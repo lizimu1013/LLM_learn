@@ -1,0 +1,67 @@
+version: '3.5'  # 使用的 Docker Compose 文件版本
+
+services:
+  etcd:  # etcd 服务，Milvus 的元数据存储依赖
+    container_name: milvus-etcd  # 容器名称
+    image: quay.io/coreos/etcd:v3.5.18  # 使用的 etcd 镜像及版本
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision  # 自动压缩模式为基于修订版本
+      - ETCD_AUTO_COMPACTION_RETENTION=1000  # 保留最近 1000 个修订版本
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296  # 数据库存储配额限制为 4GB
+      - ETCD_SNAPSHOT_COUNT=50000  # 每 50000 次事务后触发一次快照
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/etcd:/etcd  # 本地目录挂载到容器内的 /etcd 目录，用于持久化数据
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+      # 启动 etcd 服务并指定监听地址和数据目录
+    healthcheck:  # 健康检查设置
+      test: ["CMD", "etcdctl", "endpoint", "health"]  # 使用 etcdctl 检查 etcd 健康状态
+      interval: 30s  # 每 30 秒检查一次
+      timeout: 20s  # 超时时间为 20 秒
+      retries: 3  # 连续失败 3 次视为不健康
+
+  minio:  # MinIO 服务，Milvus 用于对象存储
+    container_name: milvus-minio  # 容器名称
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z  # 使用的 MinIO 镜像
+    environment:
+      MINIO_ACCESS_KEY: minioadmin  # MinIO 访问密钥
+      MINIO_SECRET_KEY: minioadmin  # MinIO 密钥
+    ports:
+      - "9001:9001"  # 控制台端口
+      - "9000:9000"  # API 服务端口
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/minio_data  # 数据持久化挂载
+    command: minio server /minio_data --console-address ":9001"
+      # 启动 MinIO 并设置控制台地址
+    healthcheck:  # 健康检查设置
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]  # 访问健康检查接口
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  standalone:  # Milvus 独立模式服务
+    container_name: milvus-standalone  # 容器名称
+    image: milvusdb/milvus:v2.5.10  # Milvus 镜像版本
+    command: ["milvus", "run", "standalone"]  # 以独立模式运行
+    security_opt:
+    - seccomp:unconfined  # 关闭 seccomp 限制，避免潜在兼容性问题
+    environment:
+      ETCD_ENDPOINTS: etcd:2379  # 指定 etcd 地址
+      MINIO_ADDRESS: minio:9000  # 指定 MinIO 地址
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus:/var/lib/milvus  # 持久化 Milvus 数据
+    healthcheck:  # 健康检查设置
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s  # 容器启动后等待 90 秒再开始健康检查
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19530:19530"  # Milvus gRPC 通信端口
+      - "9091:9091"    # Milvus HTTP 管理端口
+    depends_on:  # 启动顺序依赖
+      - "etcd"
+      - "minio"
+
+networks:
+  default:
+    name: milvus  # 设置默认网络名称为 milvus
